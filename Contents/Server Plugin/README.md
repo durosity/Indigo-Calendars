@@ -72,6 +72,43 @@ tccutil reset AppleEvents
 (Resetting the system-wide entries rather than per-binary because `osascript`
 itself doesn't have a separate per-app TCC entry under modern macOS.)
 
+## What's New in v4.2.18
+
+- **Reminders devices no longer bloat the SQL Logger history.** The `lastUpdate` state changes
+  on every refresh (about 80 times a day) and each change wrote a full 43-column history row,
+  making "Misc - Reminders" the biggest device in the database. The plugin now sets the
+  device's `sqlLoggerIgnoreStates` shared property to `lastUpdate`, so a refresh that changes
+  only that state writes no history row. `reminderCount` and all the per-reminder states are
+  still logged. It is set when the device starts, and only if the value differs, so restarts
+  don't touch the device. **Existing history is not removed.**
+  - Only Reminders devices are affected. Calendar, ICS, Merged and Apple Events devices are unchanged.
+  - To change what is ignored, edit `SQL_LOGGER_IGNORE_STATES` in `plugin.py`.
+
+## What's New in v4.2.17
+
+- **Restored the Apple Events detection fixes from v4.2.11.** An earlier merge had left
+  the v4.2.10 version of `apple_events.py` in place, so these were missing from the code
+  even though the v4.2.11 notes below were in this README:
+  - A date that later stories describe as announced or confirmed ("the launch it announced
+    for Tuesday, October 13") is treated as confirmed even when the headline hedges about
+    the products. Without this, a rumoured entry was never upgraded once the original
+    announcement story had aged out of the ~40 hour news feed.
+  - Start times must be stated as when the event begins, with a timezone, and not hedged
+    ("expect", "around", "likely"). "We expect a press release at around 9 a.m." is no longer
+    read as a start time.
+  - Event taglines are picked up from quoted phrases ("Apple Event: Welcome Home").
+  - Every mention of a date is checked, not just the first.
+
+## What's New in v4.2.16
+
+- **Far fewer device state updates.** Every refresh now sends all of a device's state
+  changes in a single `updateStatesOnServer()` call, and only for states whose value
+  actually changed. Previously a Reminders refresh made roughly 80 separate
+  `updateStateOnServer()` calls (every slot cleared, then rewritten), and Calendar, ICS
+  and Merged refreshes made three. Unchanged events and reminders now generate no
+  updates at all, which keeps SQL Logger history and Indigo clients much quieter.
+  Changes are still sent immediately on the refresh that finds them.
+
 ## What's New in v4.2.15
 
 - **ICS feeds show upcoming events, not the oldest.** Events that have already finished

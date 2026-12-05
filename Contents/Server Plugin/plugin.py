@@ -58,20 +58,78 @@ class Plugin(indigo.PluginBase):
         if self.trigger_check_thread:
             self.trigger_check_thread.join(timeout=2)
         
+    def _update_states(self, device, updates):
+        """Send state changes for one device in a single updateStatesOnServer() call.
+
+        `updates` is a dict {key: value} or a list of {"key": ..., "value": ...}. Only
+        states whose value differs from the server's current value are sent; if none
+        differ, nothing is sent. Later entries for the same key win. (v4.2.16)
+        """
+        if isinstance(updates, dict):
+            wanted = dict(updates)
+        else:
+            wanted = {}
+            for item in updates:
+                wanted[item["key"]] = item["value"]
+        if not wanted:
+            return 0
+
+        try:
+            current = indigo.devices[device.id].states  # fresh copy, not a stale snapshot
+        except Exception:
+            current = device.states
+
+        changed = []
+        for key, value in wanted.items():
+            if key not in current or str(current[key]) != str(value):
+                changed.append({"key": key, "value": value})
+
+        if changed:
+            device.updateStatesOnServer(changed)
+        self.log_debug(f"{device.name}: {len(changed)} of {len(wanted)} states changed", device)
+        return len(changed)
+
+    # States that SQL Logger should NOT record, per device type (v4.2.18).
+    # SQL Logger reads the device's shared prop "sqlLoggerIgnoreStates": a comma-separated
+    # list of state IDs (case-insensitive; a state with a ".ui" companion needs both listed).
+    # A refresh that changes only ignored states writes no history row at all.
+    # Reminders: "lastUpdate" changes on every refresh (~80 times a day) and each change
+    # wrote a full 43-column row. reminderCount and the per-reminder states stay logged.
+    # None of this plugin's states have a ".ui" companion.
+    SQL_LOGGER_IGNORE_STATES = {
+        "reminders": ["lastUpdate"],
+    }
+
+    def _ensure_sql_logger_ignore(self, device):
+        """Set the device's sqlLoggerIgnoreStates shared prop, only if it differs."""
+        states = self.SQL_LOGGER_IGNORE_STATES.get(device.deviceTypeId)
+        if not states:
+            return
+        wanted = ",".join(states)
+        try:
+            props = device.sharedProps
+            if props.get("sqlLoggerIgnoreStates", "") == wanted:
+                return                      # already set: don't touch the device on restart
+            props["sqlLoggerIgnoreStates"] = wanted
+            device.replaceSharedPropsOnServer(props)
+            self.logger.info(f"{device.name}: SQL Logger will no longer record "
+                             f"{', '.join(states)} for this device (existing history is kept)")
+        except Exception as e:
+            # Never let a history-tuning nicety stop the device from starting
+            self.logger.warning(f"{device.name}: Could not set SQL Logger ignore list: {e}")
+
     def deviceStartComm(self, device):
-        # Initialize lastUpdate state
-        device.updateStateOnServer("lastUpdate", "Never")
+        self._ensure_sql_logger_ignore(device)
         
-        if device.deviceTypeId == "calendar":
-            device.updateStateOnServer("eventCount", 0)
+        # Initialise states (one batched update, only what differs)
+        initial = {"lastUpdate": "Never"}
+        if device.deviceTypeId in ("calendar", "mergedCalendar", "icsCalendar"):
+            initial["eventCount"] = 0
         elif device.deviceTypeId == "reminders":
-            device.updateStateOnServer("reminderCount", 0)
-        elif device.deviceTypeId == "mergedCalendar":
-            device.updateStateOnServer("eventCount", 0)
-        elif device.deviceTypeId == "icsCalendar":
-            device.updateStateOnServer("eventCount", 0)
+            initial["reminderCount"] = 0
         elif device.deviceTypeId == "appleEvents":
-            device.updateStateOnServer("status", "Starting")
+            initial["status"] = "Starting"
+        self._update_states(device, initial)
         
         # Start refresh thread if auto-refresh is enabled (not for merged calendars)
         if device.deviceTypeId != "mergedCalendar":
@@ -1729,15 +1787,10 @@ return output
                 elif state["key"] == f"event{i:02d}CPdate":
                     state["value"] = cpdate_str
         
-        # Update all states at once
-        device.updateStatesOnServer(states_to_update)
-        
-        # Update metadata states
-        device.updateStateOnServer("lastUpdate", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-        device.updateStateOnServer("eventCount", len(events))
-        
-        self.log_debug(f"=== Finished updating {len(events)} events for {device.name} ===", device)
-        
+        # Event states plus metadata: one call, changed states only
+        states_to_update.append({"key": "lastUpdate", "value": datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+        states_to_update.append({"key": "eventCount", "value": len(events)})
+        self._update_states(device, states_to_update)
         
         self.log_debug(f"=== Finished updating {len(events)} events for {device.name} ===", device)
         self.log_debug(f"Updated {len(events)} events for {device.name}", device)
@@ -1831,9 +1884,9 @@ return output
                 states_to_update.append({'key': f"event{i:02d}AllDay", 'value': "false"})
                 states_to_update.append({'key': f"event{i:02d}CPdate", 'value': ""})
         
-        device.updateStatesOnServer(states_to_update)
-        device.updateStateOnServer("lastUpdate", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-        device.updateStateOnServer("eventCount", len(events_to_display))
+        states_to_update.append({'key': "lastUpdate", 'value': datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+        states_to_update.append({'key': "eventCount", 'value': len(events_to_display)})
+        self._update_states(device, states_to_update)
         
         self.log_debug(f"=== Finished updating {len(events_to_display)} merged events for {device.name} ===", device)
     
@@ -1931,12 +1984,10 @@ return output
                     elif state["key"] == f"event{i:02d}CPdate":
                         state["value"] = cpdate_str
             
-            # Update all states at once
-            device.updateStatesOnServer(states_to_update)
-            
-            # Update metadata states
-            device.updateStateOnServer("lastUpdate", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-            device.updateStateOnServer("eventCount", len(events))
+            # Event states plus metadata: one call, changed states only
+            states_to_update.append({"key": "lastUpdate", "value": datetime.now().strftime('%Y-%m-%d %H:%M:%S')})
+            states_to_update.append({"key": "eventCount", "value": len(events)})
+            self._update_states(device, states_to_update)
             
             self.log_debug(f"=== Finished updating {len(events)} ICS events for {device.name} ===", device)
             
@@ -2388,7 +2439,7 @@ return output
         days_away = -1
         if nxt:
             days_away = (datetime.strptime(nxt["date"], "%Y-%m-%d").date() - today).days
-        device.updateStatesOnServer([
+        self._update_states(device, [
             {"key": "lastUpdate", "value": datetime.now().strftime('%Y-%m-%d %H:%M:%S')},
             {"key": "status", "value": status},
             {"key": "lastResult", "value": result},
@@ -2400,7 +2451,7 @@ return output
         ])
     
     def _apple_events_set_error(self, device, message):
-        device.updateStatesOnServer([
+        self._update_states(device, [
             {"key": "status", "value": str(message)[:200]},
             {"key": "lastResult", "value": "No changes"},
         ])
@@ -3270,26 +3321,24 @@ return output
         # Get count from config
         reminder_count = int(device.pluginProps.get("reminderCount", 10))
         
-        # Clear all reminder states first
+        # Build every slot (blank by default), then send one batched update of
+        # only the states that actually changed.
+        new_states = {}
         for i in range(1, reminder_count + 1):
-            device.updateStateOnServer(f"reminder{i:02d}Name", "")
-            device.updateStateOnServer(f"reminder{i:02d}Date", "")
-            device.updateStateOnServer(f"reminder{i:02d}CPdate", "")
-            device.updateStateOnServer(f"reminder{i:02d}Id", "")
+            new_states[f"reminder{i:02d}Name"] = ""
+            new_states[f"reminder{i:02d}Date"] = ""
+            new_states[f"reminder{i:02d}CPdate"] = ""
+            new_states[f"reminder{i:02d}Id"] = ""
         
-        # Update with new data
         for i, reminder in enumerate(sorted_reminders[:reminder_count], 1):
-            # Parse the due date string to create CPdate format
-            cpdate_str = self.format_reminder_cpdate(reminder['due_date_str'])
-            
-            device.updateStateOnServer(f"reminder{i:02d}Name", reminder['name'])
-            device.updateStateOnServer(f"reminder{i:02d}Date", reminder['due_date_str'])
-            device.updateStateOnServer(f"reminder{i:02d}CPdate", cpdate_str)
-            device.updateStateOnServer(f"reminder{i:02d}Id", reminder['id'])
+            new_states[f"reminder{i:02d}Name"] = reminder['name']
+            new_states[f"reminder{i:02d}Date"] = reminder['due_date_str']
+            new_states[f"reminder{i:02d}CPdate"] = self.format_reminder_cpdate(reminder['due_date_str'])
+            new_states[f"reminder{i:02d}Id"] = reminder['id']
         
-        # Update metadata
-        device.updateStateOnServer("lastUpdate", datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-        device.updateStateOnServer("reminderCount", len(sorted_reminders))
+        new_states["lastUpdate"] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        new_states["reminderCount"] = len(sorted_reminders)
+        self._update_states(device, new_states)
         
         self.log_debug(f"=== Finished updating {len(sorted_reminders)} reminders for {device.name} ===", device)
     

@@ -60,7 +60,7 @@ LEAD_WINDOW_CHARS = 320
 HEDGE_WINDOW_CHARS = 400     # where we look for "reportedly / plans to / according to"
 PROXIMITY_CHARS = 90
 
-USER_AGENT = "Mozilla/5.0 (compatible; Indigo-Calendars-Reminders-Plugin/4.2.10)"
+USER_AGENT = "Mozilla/5.0 (compatible; Indigo-Calendars-Reminders-Plugin/4.2.17)"
 
 
 # ---------------------------------------------------------------------------
@@ -276,8 +276,12 @@ def _build_date(mon: str, day: str, year: Optional[str], wd: Optional[str],
     return None
 
 
-def find_dates(text: str, ref: date) -> List[tuple]:
-    """Return [(date, start_index)] for every plausible calendar date in `text`."""
+def find_dates(text: str, ref: date, unique: bool = True) -> List[tuple]:
+    """Return [(date, start_index)] for every plausible calendar date in `text`.
+
+    unique=True keeps only the first mention of each date; unique=False keeps every
+    mention (needed when the surrounding words matter, not just the date).
+    """
     found = []
     for pattern in (_DATE_MDY, _DATE_DMY):
         for m in pattern.finditer(text):
@@ -290,13 +294,15 @@ def find_dates(text: str, ref: date) -> List[tuple]:
             if resolved:
                 found.append((resolved, m.start()))
     found.sort(key=lambda pair: pair[1])
+    if not unique:
+        return found
     # De-duplicate identical dates while preserving order of first appearance
-    seen, unique = set(), []
+    seen, result = set(), []
     for d, pos in found:
         if d not in seen:
             seen.add(d)
-            unique.append((d, pos))
-    return unique
+            result.append((d, pos))
+    return result
 
 
 _TIME_RE = re.compile(
@@ -314,14 +320,28 @@ _TZ_MAP = {
 }
 
 
-def find_start_time(text: str):
-    """Find the first 'h[:mm] a.m./p.m. <timezone>' in `text`.
+# The time must be stated as when the thing STARTS, not predicted. MacRumors often
+# writes "we expect a press release at around 9 a.m. Eastern", which is a guess
+# about a press release, not an event start time.
+_STARTS_RE = re.compile(r"\b(?:begin|begins|beginning|start|starts|starting|kick(?:s|ing)? off|"
+                        r"take(?:s)? place|held|streamed?)\b", re.IGNORECASE)
+_APPROX_RE = re.compile(r"\b(?:expect(?:ed|s|ing)?|likely|around|about|approximately|roughly|"
+                        r"reportedly|probably|should|could|may|might|unclear|unknown)\b",
+                        re.IGNORECASE)
 
-    A time WITHOUT a timezone is ignored (see the note on EVENT_DURATION).
+
+def find_start_time(text: str):
+    """Find a clearly *stated* start time: 'begins at h[:mm] a.m./p.m. <timezone>'.
+
+    Ignored: times without a timezone, times not described as a start, and
+    predictions ("expect", "around", "likely" ...). See the note on EVENT_DURATION.
     Returns (time_of_day, tz_name) or None.
     """
     for m in _TIME_RE.finditer(text):
         if not m.group("tz"):
+            continue
+        context = text[max(0, m.start() - 110): m.end() + 30]
+        if not _STARTS_RE.search(context) or _APPROX_RE.search(context):
             continue
         hour = int(m.group("h"))
         minute = int(m.group("m") or 0)
@@ -384,9 +404,57 @@ _HEDGE_RE = re.compile(
 _TAGLINE_RE = re.compile(r":\s*['\u2018\u201c\"]([^'\u2018\u2019\u201c\u201d\"]{3,60})['\u2019\u201d\"]\s*$")
 
 
+_QUOTED_RE = re.compile(r"(?<!\w)['\u2018\u201c\"]([^'\u2018\u2019\u201c\u201d\"]{3,40})['\u2019\u201d\"](?!\w)")
+_QUOTED_BEFORE_NOUN_RE = re.compile(
+    r"['\u2018\u201c\"]([^'\u2018\u2019\u201c\u201d\"]{3,40})['\u2019\u201d\"]\s+"
+    r"(?:product\s+)?(?:launch|event|experience|presentation|keynote)\b", re.IGNORECASE)
+
+
 def _tagline_from_title(title: str) -> str:
     m = _TAGLINE_RE.search(title)
     return m.group(1).strip() if m else ""
+
+
+def _find_tagline(title: str, lead: str) -> str:
+    """The event's tagline ('Surprise and Shine', 'Welcome Home') if one is quoted."""
+    tag = _tagline_from_title(title)
+    if not tag:
+        m = _QUOTED_RE.search(title)
+        tag = m.group(1).strip() if m else ""
+    if not tag:
+        m = _QUOTED_BEFORE_NOUN_RE.search(lead)
+        tag = m.group(1).strip() if m else ""
+    if tag and tag[0].islower():
+        tag = tag[0].upper() + tag[1:]
+    return tag
+
+
+# Follow-up stories keep reporting a date Apple has already announced, usually with
+# hedged wording about the PRODUCTS ("reportedly plans to unveil a hub as part of the
+# launch it announced for Tuesday, October 13"). "announced/confirmed" right next to
+# the date means the DATE is official even if the headline hedges.
+_DATE_CONFIRM_RE = re.compile(
+    r"\b(?:(?:it|apple|the company)\s+(?:(?:has|have|just|officially|recently|already)\s+)*"
+    r"(?:announced|confirmed)\s+(?:for|that|the|its|an?)\b"
+    r"|(?:has|have|had|was|were)\s+(?:been\s+)?(?:officially\s+)?(?:announced|confirmed)\b"
+    r"|(?:recently|officially|already)\s+(?:announced|confirmed)\b"
+    r"|confirmed\s+by\s+apple|announced\s+for)", re.IGNORECASE)
+_EVENT_NOUN_RE = re.compile(r"\b(?:event|launch|keynote|presentation|experience)\b", re.IGNORECASE)
+DATE_CONFIRM_CONTEXT_CHARS = 140
+
+
+def _make_confirmed(event_date: date, title: str, item: "FeedItem", lead: str) -> Candidate:
+    """Build a confirmed Candidate; timed only if a start time was clearly stated."""
+    found = find_start_time(lead)
+    zone = _zone(found[1]) if found else None
+    start = (datetime.combine(event_date, found[0], tzinfo=zone)
+             if (found and zone is not None) else None)
+    return Candidate(
+        kind=KIND_CONFIRMED, event_date=event_date, start=start,
+        all_day=start is None,      # no stated time: date only, never a guessed time
+        tagline=_find_tagline(title, lead), headline=title, url=item.link,
+        wwdc=bool(re.search(r"\bWWDC\b", title)),
+    )
 
 
 def _near_trigger(text: str, pos: int, trigger_re) -> bool:
@@ -423,17 +491,21 @@ def classify(item: FeedItem, cfg: Config, today: date) -> Optional[Candidate]:
             event_date = title_dates[0][0]
             if (today - timedelta(days=1) <= event_date <= confirmed_horizon
                     and event_date <= ref + timedelta(days=MAX_LEAD_DAYS)):
-                found = find_start_time(lead)          # needs an explicit timezone
-                zone = _zone(found[1]) if found else None
-                start = (datetime.combine(event_date, found[0], tzinfo=zone)
-                         if (found and zone is not None) else None)
-                return Candidate(
-                    kind=KIND_CONFIRMED, event_date=event_date, start=start,
-                    all_day=start is None,      # no stated time: date only, never a guessed time
-                    tagline=_tagline_from_title(title),
-                    headline=title, url=item.link,
-                    wwdc=bool(re.search(r"\bWWDC\b", title)),
-                )
+                return _make_confirmed(event_date, title, item, lead)
+
+    # -------- Confirmed (follow-up story): the date is described as announced ----
+    # Applies even when the headline hedges, because the hedge is about product
+    # details. Needs "announced/confirmed" AND an event word right beside the date.
+    if _APPLEISH_RE.search(title + " " + lead[:200]):
+        combined = title + " . " + lead
+        for event_date, pos in find_dates(combined, ref, unique=False):
+            if not (today - timedelta(days=1) <= event_date <= confirmed_horizon
+                    and event_date <= ref + timedelta(days=MAX_LEAD_DAYS)):
+                continue
+            context = combined[max(0, pos - DATE_CONFIRM_CONTEXT_CHARS):
+                               pos + DATE_CONFIRM_CONTEXT_CHARS]
+            if _DATE_CONFIRM_RE.search(context) and _EVENT_NOUN_RE.search(context):
+                return _make_confirmed(event_date, title, item, lead)
 
     # -------- Rumoured: launch-ish headline with a concrete future date -----
     # A "rumour" must actually read like one. Plain factual stories that happen to
@@ -470,7 +542,10 @@ def find_candidates(items: List[FeedItem], cfg: Config, today: date) -> List[Can
         if cand is None:
             continue
         existing = by_date.get(cand.key)
-        if existing is None or (existing.kind == KIND_RUMOURED and cand.kind == KIND_CONFIRMED):
+        if (existing is None
+                or (existing.kind == KIND_RUMOURED and cand.kind == KIND_CONFIRMED)
+                or (existing.kind == KIND_CONFIRMED and cand.kind == KIND_CONFIRMED
+                    and not existing.tagline and cand.tagline)):
             by_date[cand.key] = cand
     return sorted(by_date.values(), key=lambda c: c.event_date)
 

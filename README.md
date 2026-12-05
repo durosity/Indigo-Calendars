@@ -86,6 +86,8 @@ This device monitors one or more reminder lists.
 
 Device-level states are `reminderCount` and `lastUpdate`.
 
+**SQL Logger:** `lastUpdate` changes on every refresh, so the plugin sets this device's `sqlLoggerIgnoreStates` property to `lastUpdate`. A refresh that changes nothing else writes no SQL Logger history row, while `reminderCount` and the per-reminder states are still logged.
+
 ### ICS Calendar Feed
 
 This device has the same event states and options as a Calendar device, but reads from an `.ics` URL rather than Calendar.app. It suits public sports fixtures, school term dates, bin collections and similar feeds.
@@ -102,9 +104,10 @@ This device combines any number of Calendar and ICS devices into a single sorted
 
 This device watches the MacRumors feed and adds upcoming Apple events to a calendar in Calendar.app.
 
-- **Confirmed events** are those Apple has announced. They are always added, as a timed event if the story gives a time with a timezone, otherwise as all-day.
+- **Confirmed events** are those Apple has announced. They are always added, as a timed event if the story states when it begins, with a timezone, otherwise as all-day.
 - **Rumoured events** are optional and off by default. They are added as all-day entries with a label you choose, such as `[Rumour] Apple Event`, so they can't be mistaken for confirmed dates.
 - When Apple confirms a rumoured date, the existing entry is **upgraded in place**, and anything you've added to its notes is kept.
+- A date that later stories describe as announced or confirmed counts as confirmed, even if their headlines hedge about the products.
 - If you delete a rumoured entry, the plugin won't add it back.
 
 The states are `status`, `lastResult`, `lastUpdate`, `upcomingCount`, `nextEventName`, `nextEventDate`, `nextEventKind` (`confirmed` or `rumoured`) and `nextEventDaysAway` (`-1` when none).
@@ -249,6 +252,18 @@ Turn on **Enable Debug Logging** in the device's settings and check the Indigo e
 ---
 
 ## Changelog
+
+### 4.2.18
+- Reminders devices no longer bloat the SQL Logger history. `lastUpdate` changes on every refresh, so the plugin now sets the device's `sqlLoggerIgnoreStates` to `lastUpdate`. `reminderCount` and the per-reminder states are still logged, and existing history is not removed.
+
+### 4.2.17
+- Restored the Apple Events detection fixes, which had been overwritten by an older copy of `apple_events.py`.
+  - A date that later stories describe as announced or confirmed counts as confirmed even when the headline hedges about the products, so a rumoured entry is still upgraded after the original announcement has aged out of the news feed.
+  - Start times must be stated as when the event begins, with a timezone, and not hedged ("expect", "around"). Predicted press-release times are ignored.
+  - Event taglines are picked up from quoted phrases, and every mention of a date is checked.
+
+### 4.2.16
+- Far fewer device state updates. Each refresh sends all changed states in one `updateStatesOnServer()` call, and only for states whose value changed. Unchanged events and reminders generate no updates, which keeps SQL Logger history and Indigo clients much quieter.
 
 ### 4.2.15
 - ICS feeds skip events that have already finished, so feeds with years of history show upcoming events.
